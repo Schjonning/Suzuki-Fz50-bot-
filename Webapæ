@@ -1,0 +1,145 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+// NOTE: This prototype runs 100% in the browser. It does NOT call any external AI service. // It extracts text from a PDF, indexes it locally, and answers strictly with excerpts // from the manual. Great for a demo; you can later swap the search step for embeddings+LLM.
+
+// Libraries (available in the canvas runtime as NPM packages): // - pdfjs-dist for PDF text extraction // - lunr for lightweight full‑text search
+
+import * as pdfjsLib from "pdfjs-dist"; import lunr from "lunr";
+
+// Worker setup for pdfjs (required in browser) pdfjsLib.GlobalWorkerOptions.workerSrc = https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js;
+
+// ---- Utility: chunk text with overlap ------------------------------------------------------- function chunkText(text, { chunkSize = 1200, overlap = 150 } = {}) { const chunks = []; let start = 0; while (start < text.length) { const end = Math.min(start + chunkSize, text.length); const slice = text.slice(start, end); chunks.push(slice); if (end === text.length) break; start = end - overlap; } return chunks; }
+
+// Clean up whitespace and control chars function normalizeText(s) { return s .replace(/\u00a0/g, " ") .replace(/[\t\r\f]+/g, " ") .replace(/\s+/g, " ") .trim(); }
+
+// Extract page text from PDF async function extractPdfText(file) { const arrayBuffer = await file.arrayBuffer(); const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise; const pages = []; for (let p = 1; p <= pdf.numPages; p++) { const page = await pdf.getPage(p); const content = await page.getTextContent(); const strings = content.items.map((it) => (it.str || "")); const pageText = normalizeText(strings.join(" ")); pages.push({ pageNumber: p, text: pageText }); } return pages; }
+
+// Build a lunr index over chunks function buildIndex(pages) { let documents = []; pages.forEach(({ pageNumber, text }) => { const chunks = chunkText(text); chunks.forEach((chunk, i) => { const id = ${pageNumber}-${i + 1}; // e.g., 12-3 documents.push({ id, pageNumber, chunkIndex: i + 1, text: chunk }); }); });
+
+const idx = lunr(function () { this.ref("id"); this.field("text"); documents.forEach((doc) => this.add(doc)); });
+
+const byId = new Map(documents.map((d) => [d.id, d])); return { idx, byId }; }
+
+// Retrieve top K relevant chunks function searchIndex(index, query, k = 5) { if (!index) return []; try { const results = index.idx.search(query); return results.slice(0, k).map((r) => index.byId.get(r.ref)); } catch (e) { // If lunr query syntax fails, try a fallback simple query const safe = query.replace(/[^\p{L}\p{N}\s]/gu, " "); const results = index.idx.search(safe); return results.slice(0, k).map((r) => index.byId.get(r.ref)); } }
+
+// Highlight matched snippets (very simple) function snippet(text, q, maxLen = 360) { const qLower = q.toLowerCase(); const i = text.toLowerCase().indexOf(qLower); if (i === -1) return text.slice(0, maxLen) + (text.length > maxLen ? "…" : ""); const start = Math.max(0, i - Math.floor(maxLen / 3)); const end = Math.min(text.length, i + q.length + Math.floor((2 * maxLen) / 3)); let snip = text.slice(start, end); if (start > 0) snip = "…" + snip; if (end < text.length) snip = snip + "…"; return snip; }
+
+// Message bubble function Bubble({ role, children }) { const isUser = role === "user"; return ( <div className={w-full flex ${isUser ? "justify-end" : "justify-start"}}> <div className={max-w-[80%] rounded-2xl px-4 py-3 shadow ${isUser ? "bg-black text-white" : "bg-white text-gray-900"}}> {children} </div> </div> ); }
+
+export default function ManualChatbotApp() { const [pdfFile, setPdfFile] = useState(null); const [pages, setPages] = useState([]); const [index, setIndex] = useState(null); const [loading, setLoading] = useState(false); const [error, setError] = useState(""); const [ready, setReady] = useState(false);
+
+const [question, setQuestion] = useState(""); const [messages, setMessages] = useState([ { role: "assistant", content: "Upload en service‑manual (PDF), og stil et spørgsmål. Jeg svarer kun ud fra manualen.", }, ]);
+
+const onPickFile = async (file) => { setError(""); if (!file) return; setPdfFile(file); setLoading(true); try { const extracted = await extractPdfText(file); setPages(extracted); const ix = buildIndex(extracted); setIndex(ix); setReady(true); } catch (e) { console.error(e); setError("Kunne ikke læse PDF'en. Prøv evt. en anden fil."); } finally { setLoading(false); } };
+
+const ask = async () => { const q = question.trim(); if (!q) return; setQuestion("");
+
+// Push user message
+setMessages((m) => [...m, { role: "user", content: q }]);
+
+// Find top chunks
+const hits = searchIndex(index, q, 4);
+if (!hits || hits.length === 0) {
+  setMessages((m) => [
+    ...m,
+    {
+      role: "assistant",
+      content: "Det fremgår ikke af manualen.",
+    },
+  ]);
+  return;
+}
+
+// Compose strictly-from-manual answer with citations
+const parts = hits.map((h, i) => ({
+  page: h.pageNumber,
+  text: snippet(h.text, q),
+  id: h.id,
+}));
+
+const answer = `Ud fra manualen fandt jeg følgende relevante uddrag (kun citater fra manualen):\n\n` +
+  parts
+    .map((p, i) => `(${i + 1}) [Side ${p.page}] ${p.text}`)
+    .join("\n\n");
+
+setMessages((m) => [...m, { role: "assistant", content: answer }]);
+
+};
+
+return ( <div className="min-h-screen bg-gray-50 text-gray-900"> <div className="mx-auto max-w-4xl px-4 py-8"> <header className="mb-6"> <h1 className="text-3xl font-bold tracking-tight">Manual‑Assistent (RAG‑lite, offline)</h1> <p className="text-sm text-gray-600 mt-1">Prototypen svarer <span className="font-semibold">kun</span> med uddrag fra den uploadede PDF. Ingen ekstern AI benyttes.</p> </header>
+
+<section className="mb-6">
+      <div className="rounded-2xl border bg-white p-4 shadow-sm">
+        <div className="flex items-center gap-3">
+          <label className="inline-flex items-center px-4 py-2 rounded-xl border cursor-pointer hover:bg-gray-50">
+            <input
+              type="file"
+              accept="application/pdf"
+              className="hidden"
+              onChange={(e) => onPickFile(e.target.files?.[0])}
+            />
+            <span className="text-sm font-medium">Vælg PDF‑manual</span>
+          </label>
+          {pdfFile && (
+            <span className="text-sm text-gray-700 truncate">{pdfFile.name}</span>
+          )}
+          {loading && <span className="text-sm animate-pulse">Indekserer…</span>}
+          {ready && !loading && (
+            <span className="text-sm text-green-600">Klar ✔︎</span>
+          )}
+          {error && <span className="text-sm text-red-600">{error}</span>}
+        </div>
+        {pages.length > 0 && (
+          <div className="mt-3 text-xs text-gray-600">Indlæste sider: {pages.length}</div>
+        )}
+      </div>
+    </section>
+
+    <section className="mb-6 h-[55vh] overflow-y-auto rounded-2xl border bg-white p-4 shadow-sm">
+      <div className="flex flex-col gap-3">
+        {messages.map((m, idx) => (
+          <Bubble key={idx} role={m.role}>
+            {m.content.split("\n").map((line, i) => (
+              <p key={i} className="whitespace-pre-wrap leading-relaxed">{line}</p>
+            ))}
+          </Bubble>
+        ))}
+      </div>
+    </section>
+
+    <section className="sticky bottom-4">
+      <div className="rounded-2xl border bg-white p-3 shadow-sm flex items-center gap-2">
+        <input
+          className="w-full rounded-xl border px-3 py-2 focus:outline-none focus:ring-2 focus:ring-black"
+          placeholder={ready ? "Stil et spørgsmål om manualen…" : "Upload først en PDF‑manual…"}
+          value={question}
+          onChange={(e) => setQuestion(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              ask();
+            }
+          }}
+          disabled={!ready}
+        />
+        <button
+          onClick={ask}
+          disabled={!ready || !question.trim()}
+          className="rounded-xl bg-black px-4 py-2 text-white disabled:opacity-50"
+        >
+          Send
+        </button>
+      </div>
+      <p className="text-xs text-gray-500 mt-2">Tip: Skriv fx “Hvordan nulstiller jeg fejl E21?” eller “Momenter for skruer i dækpanel”.</p>
+    </section>
+
+    <footer className="mt-8 text-xs text-gray-500">
+      <p>
+        Begrænsninger: Simpel tekstsøgning (lunr). For avancerede svar, udskift søgningen med embeddings + LLM
+        i backend, og fasthold reglen “svar kun ud fra manualen”.
+      </p>
+    </footer>
+  </div>
+</div>
+
+); }
